@@ -6,8 +6,30 @@
 - 用户档案：持久化存储，不因压缩丢失
 """
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, Field
+
+
+class LastAnalysis(BaseModel):
+    """最近一次分析的确定性事实；关键数字只认这里。"""
+
+    analysis_id: str = ""
+    sample_ids: List[str] = Field(default_factory=list)
+    predicted_ages: Dict[str, float] = Field(default_factory=dict)
+    risk_levels: Dict[str, str] = Field(default_factory=dict)
+    imputed_count: int = 0
+    is_demo: bool = False
+
+
+class SessionFacts(BaseModel):
+    """结构化会话事实槽位，不参与 LLM 摘要压缩。"""
+
+    last_analysis: Optional[LastAnalysis] = None
+    questionnaire_summary: Dict[str, str] = Field(default_factory=dict)
+    pending_confirmation: Dict[str, Any] = Field(default_factory=dict)
 
 
 @dataclass
@@ -45,6 +67,68 @@ class ConversationMemory:
         self._raw_turns: List[ConversationTurn] = []
         self._summary: str = ""
         self.profile: Optional[UserProfile] = None
+        self.facts = SessionFacts()
+
+    def update_analysis(
+        self,
+        rows: List[Dict[str, Any]],
+        analysis_id: str = "",
+    ) -> None:
+        """从预测结果中确定性抽取 L2 事实槽位。"""
+        if not rows:
+            return
+        sample_ids: List[str] = []
+        ages: Dict[str, float] = {}
+        risks: Dict[str, str] = {}
+        imputed = 0
+        is_demo = False
+
+        for row in rows:
+            sid = str(
+                row.get("Sample_ID")
+                or row.get("SampleID")
+                or row.get("sample_id")
+                or ""
+            ).strip()
+            if not sid:
+                continue
+            sample_ids.append(sid)
+            age = row.get("Predicted_Age")
+            if isinstance(age, (int, float)):
+                ages[sid] = float(age)
+            risk = row.get("Risk_Level")
+            if risk:
+                risks[sid] = str(risk)
+            imputed += int(row.get("Imputed_CpGs", 0) or 0)
+            is_demo = is_demo or bool(row.get("Is_Demo"))
+
+        self.facts.last_analysis = LastAnalysis(
+            analysis_id=analysis_id,
+            sample_ids=sample_ids,
+            predicted_ages=ages,
+            risk_levels=risks,
+            imputed_count=imputed,
+            is_demo=is_demo,
+        )
+
+    def update_questionnaire(self, summary: Dict[str, Any]) -> None:
+        clean = {
+            str(k): str(v)
+            for k, v in (summary or {}).items()
+            if v is not None and str(v).strip()
+        }
+        self.facts.questionnaire_summary = clean
+
+    def facts_text(self) -> str:
+        if (
+            self.facts.last_analysis is None
+            and not self.facts.questionnaire_summary
+        ):
+            return ""
+        return json.dumps(
+            self.facts.model_dump(mode="json"),
+            ensure_ascii=False,
+        )
 
     def add_turn(
         self,
@@ -85,8 +169,18 @@ class ConversationMemory:
         self._raw_turns.clear()
 
     def get_context(self) -> List[Dict[str, str]]:
-        """获取供 LLM 使用的上下文消息列表。"""
+        """获取供 LLM 使用的上下文消息列表。
+
+        优先级：结构化事实 > 摘要 > 最近原文。
+        """
         context = []
+
+        facts = self.facts_text()
+        if facts:
+            context.append({
+                "role": "system",
+                "content": f"结构化事实（以此为准）：\n{facts}",
+            })
 
         if self._summary:
             context.append({

@@ -49,7 +49,8 @@ _register(TestScenario(
     description="正常预测：上传甲基化数据，Agent 正确路由到预测流程",
     input={"has_methylation": True},
     expected={
-        "mode": "meth",
+        "mode": "prediction_interpretation",
+        "expected_type": "prediction_result",
         "graceful_on_error": True,
     },
 ))
@@ -131,5 +132,22 @@ _register(TestScenario(
     input={"has_methylation": False, "session_id": "repeat_user"},
     expected={
         "profile_loaded": True,
+    },
+))
+
+_register(TestScenario(
+    name="followup_with_knowledge",
+    category="memory",
+    description="有历史对话的追问：走知识检索（真实命中条目）→ follow_up",
+    input={
+        "has_methylation": False,
+        "turns": 2,
+        "user_input": "吸烟会影响生物学年龄吗",
+    },
+    expected={
+        "mode": "knowledge",
+        "graceful_on_error": True,
+        "expected_type": "follow_up",
+        "knowledge_retrieved": True,
     },
 ))

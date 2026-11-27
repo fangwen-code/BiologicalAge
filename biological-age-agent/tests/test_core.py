@@ -13,8 +13,27 @@ import pytest
 _root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_root))
 
+from app.errors import (
+    CgPrefixError,
+    CpgFormatError,
+    GenderError,
+)
+from app.grounding import (
+    StructuredReport,
+    SampleFinding,
+    extract_ground_truth,
+    parse_report_json,
+    render_report,
+    validate_report,
+)
+from app.model import _detect_cpg_columns, _validate_gender
 from app.utils import read_input_file, generate_demo
-from agent.knowledge_tool import search_knowledge, search_knowledge_by_risk, format_knowledge_reply
+from app.questionnaire import Questionnaire, QuestionnaireStore, build_personal_query
+from agent.knowledge_tool import (
+    search_knowledge,
+    search_knowledge_by_risk,
+    format_knowledge_reply,
+)
 from agent.memory import ConversationMemory
 
 
@@ -156,3 +175,231 @@ class TestConversationMemory:
         mem = ConversationMemory()
         mem.add_turn("你好", "你好！")
         assert mem.set_feedback("invalid") is False
+
+
+# ======================================================================
+# Typed Errors — 类型化异常（不依赖模型文件）
+# ======================================================================
+
+class TestTypedErrors:
+    def test_cpg_format_error(self):
+        """无有效 CpG 列应抛 CpgFormatError。"""
+        with pytest.raises(CpgFormatError):
+            _detect_cpg_columns(pd.DataFrame({"Foo": [1]}))
+
+    def test_cg_prefix_error(self):
+        """cg 前缀列应抛 CgPrefixError。"""
+        with pytest.raises(CgPrefixError):
+            _detect_cpg_columns(pd.DataFrame({"cg00000001": [0.5]}))
+
+    def test_gender_error(self):
+        """无法识别的性别应抛 GenderError。"""
+        with pytest.raises(GenderError):
+            _validate_gender(pd.DataFrame({"Gender": ["未知"]}))
+
+    def test_typed_errors_are_valueerror(self):
+        """校验类异常必须是 ValueError 子类（/predict 返回 400）。"""
+        assert issubclass(CpgFormatError, ValueError)
+        assert issubclass(GenderError, ValueError)
+
+
+# ======================================================================
+# Gap Scoring — age_range 区间打分
+# ======================================================================
+
+class TestGapScoring:
+    def test_low_gap_prefers_mild_entries(self):
+        """age_gap=0.5 时应优先返回 0-5 岁轻中度条目的 K006。"""
+        rows = [e.id for e in search_knowledge_by_risk(0.5, "medium risk", max_results=2)]
+        assert "K006" in rows
+
+    def test_gap_near_5_surfaces_k004(self):
+        """age_gap=4.9 接近 5 时，应把 >5 年显著加速的 K004 顶上来。"""
+        rows = [e.id for e in search_knowledge_by_risk(4.9, "medium risk", max_results=2)]
+        assert "K004" in rows
+
+    def test_negative_gap_prefers_k005(self):
+        """age_gap=-2 时负向加速条目 K005 应排第一。"""
+        rows = [e.id for e in search_knowledge_by_risk(-2.0, "lower risk", max_results=2)]
+        assert rows[0] == "K005"
+
+    def test_gap_none_no_crash(self):
+        """age_gap 缺失时不应崩溃，正常返回结果。"""
+        results = search_knowledge_by_risk(float("nan"), "medium risk", max_results=2)
+        assert len(results) > 0
+
+
+# ======================================================================
+# Questionnaire — 生活方式问卷个性化
+# ======================================================================
+
+class TestQuestionnaire:
+    """问卷答案 -> 个性化关键词 -> 知识条目命中。"""
+
+    def test_build_personal_query_maps_answers(self):
+        """吸烟/压力/睡眠等答案应映射为对应检索关键词。"""
+        q = Questionnaire(
+            sample_id="S001",
+            smoking="current",
+            exercise="low",
+            sleep="poor",
+            stress="high",
+            diet="unhealthy",
+            alcohol="frequent",
+        )
+        query = build_personal_query(q)
+        assert "吸烟" in query
+        assert "压力" in query
+        assert "睡眠" in query
+
+    def test_build_personal_query_empty_when_no_answers(self):
+        """没有作答时应返回空字符串，检索不受影响。"""
+        assert build_personal_query(Questionnaire(sample_id="S001")) == ""
+
+    def test_personal_keywords_hit_knowledge_entries(self):
+        """吸烟+压力应命中 K013（吸烟）和 K011（压力）。"""
+        q = Questionnaire(sample_id="S001", smoking="current", stress="high")
+        query = build_personal_query(q)
+        ids = [e.id for e in search_knowledge(query, max_results=5)]
+        assert "K013" in ids
+        assert "K011" in ids
+
+    def test_store_save_and_get(self):
+        """问卷应按 sample_id 存取，未上传的样本返回 None。"""
+        store = QuestionnaireStore()
+        store.save(Questionnaire(sample_id="S001", smoking="current"))
+        assert store.get("S001").smoking == "current"
+        assert store.get("missing") is None
+
+
+# ======================================================================
+# Grounding — LLM 报告校验
+# ======================================================================
+
+class TestGrounding:
+    def test_validate_detects_fabricated_age(self):
+        """LLM 报告编造年龄应被拦截。"""
+        truth = [{"sample_id": "S1", "predicted_age": 41.2, "risk_level": "medium risk"}]
+        report = StructuredReport(
+            report_date="2026-08-09",
+            conclusion="测试",
+            samples=[SampleFinding(sample_id="S1", predicted_age=35.0, risk_level="medium risk")],
+        )
+        errors = validate_report(report, truth)
+        assert len(errors) == 1
+        assert "41.2" in errors[0]
+
+    def test_validate_detects_unknown_sample(self):
+        """报告出现未知样本应被拦截。"""
+        truth = [{"sample_id": "S1", "predicted_age": 41.2, "risk_level": "medium risk"}]
+        report = StructuredReport(
+            report_date="2026-08-09",
+            conclusion="测试",
+            samples=[SampleFinding(sample_id="S999", predicted_age=41.2, risk_level="medium risk")],
+        )
+        errors = validate_report(report, truth)
+        assert any("S999" in e for e in errors)
+
+    def test_validate_ok_on_matching(self):
+        """报告与基准一致时应通过校验。"""
+        truth = [{"sample_id": "S1", "predicted_age": 41.2, "risk_level": "medium risk"}]
+        report = StructuredReport(
+            report_date="2026-08-09",
+            conclusion="测试",
+            samples=[SampleFinding(sample_id="S1", predicted_age=41.2, risk_level="medium risk")],
+        )
+        assert validate_report(report, truth) == []
+
+    def test_validate_requires_all_ground_truth_samples(self):
+        """报告漏掉模型输出样本应被拦截，避免只挑有利样本。"""
+        truth = [
+            {"sample_id": "S1", "predicted_age": 41.2, "risk_level": "medium risk"},
+            {"sample_id": "S2", "predicted_age": 50.0, "risk_level": "higher risk"},
+        ]
+        report = StructuredReport(
+            report_date="2026-08-09",
+            conclusion="测试",
+            samples=[
+                SampleFinding(
+                    sample_id="S1",
+                    predicted_age=41.2,
+                    risk_level="medium risk",
+                )
+            ],
+        )
+        errors = validate_report(report, truth)
+        assert any("缺少样本" in e and "S2" in e for e in errors)
+
+    def test_validate_detects_duplicate_samples(self):
+        """同一样本重复出现应被拦截。"""
+        truth = [
+            {"sample_id": "S1", "predicted_age": 41.2, "risk_level": "medium risk"}
+        ]
+        report = StructuredReport(
+            report_date="2026-08-09",
+            conclusion="测试",
+            samples=[
+                SampleFinding(
+                    sample_id="S1",
+                    predicted_age=41.2,
+                    risk_level="medium risk",
+                ),
+                SampleFinding(
+                    sample_id="S1",
+                    predicted_age=41.2,
+                    risk_level="medium risk",
+                ),
+            ],
+        )
+        errors = validate_report(report, truth)
+        assert any("重复样本" in e for e in errors)
+
+    def test_render_report_includes_validated_samples(self):
+        """最终文本必须展示经过 grounding 的样本结果。"""
+        report = StructuredReport(
+            report_date="2026-08-09",
+            conclusion="结论",
+            samples=[
+                SampleFinding(
+                    sample_id="S1",
+                    predicted_age=41.2,
+                    risk_level="medium risk",
+                )
+            ],
+        )
+        text = render_report(report, "2026-08-09")
+        assert "S1" in text
+        assert "41.2" in text
+        assert "medium risk" in text
+
+    def test_parse_json_with_fence(self):
+        """应容忍 ```json 代码块包裹。"""
+        raw = '```json\n{"report_date": "2026-08-09", "conclusion": "ok", "samples": []}\n```'
+        report = parse_report_json(raw)
+        assert report.conclusion == "ok"
+
+    def test_render_report(self):
+        """渲染结果应包含日期与建议。"""
+        report = StructuredReport(
+            report_date="2026-08-09",
+            conclusion="结论",
+            sections=["数据说明"],
+            recommendations=["建议一"],
+        )
+        text = render_report(report, "2026-08-09")
+        assert "2026-08-09" in text
+        assert "数据说明" in text
+        assert "建议一" in text
+
+    def test_extract_ground_truth(self):
+        """从分析数据中提取基准值。"""
+        data = {
+            "tool_results": {
+                "methylation_clock": [
+                    {"Sample_ID": "S1", "Predicted_Age": 41.2, "Risk_Level": "medium risk"}
+                ]
+            }
+        }
+        truth = extract_ground_truth(data)
+        assert truth[0]["predicted_age"] == 41.2
+        assert truth[0]["risk_level"] == "medium risk"

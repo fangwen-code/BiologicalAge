@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Epigenetic Age — 生物学年龄预测</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%20100%20100%22%3E%3Ctext%20y=%22.9em%22%20font-size=%2290%22%3E🧬%3C/text%3E%3C/svg%3E">
 
 <!-- Fonts -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -596,10 +597,10 @@ header {
     </div>
 
     <div class="card">
-        <div class="card-title">📥 第一步：下载参考 Demo</div>
-        <p>Demo 文件包含模型所需的所有 CpG 位点，可直接参考格式整理数据。</p>
+        <div class="card-title">📥 第一步：下载演示数据</div>
+        <p>演示文件使用合成 CpG 占位符与合成演示模型，可直接上传体验完整流程；结果仅用于功能演示，不代表真实生物学年龄。真实预测请上传检测机构提供的 Beta 矩阵。</p>
         <a href="/download-demo" class="btn btn-secondary" style="margin-top:0.8rem;">
-            ↓ 下载 Demo 文件
+            ↓ 下载演示数据
         </a>
     </div>
 
@@ -616,7 +617,7 @@ header {
 
     <div class="card">
         <div class="card-title">📤 第二步：上传数据并预测</div>
-        <p>必需列：SampleID、hg38 chr_pos 位点、Gender。可选列：Chronological_Age。</p>
+        <p>必需列：SampleID、CpG 位点列（hg38 chr_pos）、Gender（模型特征）。建议列：Chronological_Age（用于年龄差/风险分级，缺失时风险为 N/A）。其他表型列可保留，当前不参与模型预测。</p>
 
         <form id="classicForm" action="/predict" method="post" enctype="multipart/form-data">
             <div class="upload-zone" id="uploadZone">
@@ -625,11 +626,6 @@ header {
                 <div class="hint" id="fileName">支持 xlsx / csv / tsv / txt</div>
                 <input type="file" name="file" id="fileInput"
                        accept=".xlsx,.xls,.csv,.tsv,.txt" required>
-            </div>
-
-            <div class="option-row">
-                <input type="checkbox" name="fill_missing" id="fillMissing" checked>
-                <label for="fillMissing">缺失位点时用训练集均值填充</label>
             </div>
 
             <button type="submit" class="btn btn-primary" id="predictBtn">
@@ -736,33 +732,78 @@ function updateFileName() {
 // ======================================================================
 // Classic: Submit Prediction
 // ======================================================================
-document.getElementById('classicForm').addEventListener('submit', async function(e) {
+const classicForm = document.getElementById('classicForm');
+
+classicForm.addEventListener('submit', e => {
     e.preventDefault();
+    submitPredict(false);
+});
+
+async function submitPredict(forceFill) {
     const btn = document.getElementById('predictBtn');
     const resDiv = document.getElementById('predictResult');
     btn.disabled = true; btn.innerHTML = '⏳ 分析中...';
     resDiv.style.display = 'none';
+    resDiv.replaceChildren();
 
     try {
-        const resp = await fetch('/predict', { method: 'POST', body: new FormData(this) });
+        const url = forceFill ? '/predict?fill_missing=true' : '/predict';
+        const resp = await fetch(url, { method: 'POST', body: new FormData(classicForm) });
         if (!resp.ok) {
-            const err = await resp.json();
-            showResult(resDiv, '❌ ' + (err.detail || '预测失败'), true);
+            let err = {};
+            try { err = await resp.json(); } catch (_) {}
+            const e = err.error || {};
+            if (e.code === 'CONFIRMATION_REQUIRED') {
+                showConfirmPredict(resDiv, e);
+            } else {
+                const msg = e.message || err.detail || '预测失败';
+                const rid = e.request_id || err.request_id;
+                showResult(
+                    resDiv,
+                    '❌ ' + msg + (rid ? '（request_id: ' + rid + '）' : ''),
+                    true
+                );
+            }
             return;
         }
         const blob = await resp.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a'); a.href = url; a.download = 'bio_age_result.xlsx'; a.click();
-        URL.revokeObjectURL(url);
+        const urlObj = URL.createObjectURL(blob);
+        const a = document.createElement('a'); a.href = urlObj; a.download = 'bio_age_result.xlsx'; a.click();
+        URL.revokeObjectURL(urlObj);
         showResult(resDiv, '✓ 预测完成，文件已自动下载', false);
-        document.getElementById('classicForm').reset();
+        classicForm.reset();
         fileName.textContent = '支持 xlsx / csv / tsv / txt';
     } catch (err) {
         showResult(resDiv, '❌ 网络错误: ' + err.message, true);
     } finally {
         btn.disabled = false; btn.innerHTML = '▶ 开始预测';
     }
-});
+}
+
+function showConfirmPredict(el, errorObj) {
+    el.style.display = 'block';
+    el.style.background = 'rgba(245,158,11,0.12)';
+    el.style.color = '#b45309';
+    el.replaceChildren();
+
+    const details = errorObj.details || {};
+    const msg = document.createElement('div');
+    msg.style.whiteSpace = 'pre-line';
+    msg.textContent = details.reason
+        || errorObj.message
+        || '检测到未检出位点，是否使用均值填充后继续？';
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-primary';
+    btn.style.marginTop = '0.6rem';
+    btn.textContent = '✓ 确认均值填充并继续';
+    btn.onclick = () => submitPredict(true);
+
+    el.appendChild(msg);
+    el.appendChild(btn);
+}
+
 function showResult(el, msg, isError) {
     el.style.display = 'block';
     el.style.background = isError ? 'rgba(239,68,68,0.1)' : 'rgba(20,212,167,0.1)';
@@ -776,6 +817,7 @@ function showResult(el, msg, isError) {
 const SESSION_KEY = 'ea_session_id';
 let sessionId = localStorage.getItem(SESSION_KEY) || '';
 let chatFile = null;
+let lastChatRequest = null;
 
 const chatMessages = document.getElementById('chatMessages');
 const chatInput = document.getElementById('chatInput');
@@ -804,32 +846,70 @@ async function doSend() {
     const text = chatInput.value.trim();
     if (!text && !chatFile) return;
 
-    // Show user message
     addChatMsg(text || (chatFile ? '(已上传: ' + chatFile.name + ')' : ''), 'user');
     chatInput.value = '';
 
-    // Loading indicator
+    // 记住本次请求，确认填充时复用同一个文件
+    lastChatRequest = {
+        message: text || (chatFile ? '请分析我的数据' : ''),
+        file: chatFile,
+    };
+
+    const formData = new FormData();
+    formData.append('message', lastChatRequest.message);
+    if (chatFile) formData.append('file', chatFile);
+    if (sessionId) formData.append('session_id', sessionId);
+
+    await sendChat(formData);
+    chatFile = null; chatFileBadge.style.display = 'none'; chatFileInput.value = '';
+}
+
+async function sendChat(formData) {
+    // 旧确认按钮失效，避免引用过期的请求
+    document.querySelectorAll('.confirm-fill-btn').forEach(b => {
+        b.disabled = true;
+        b.style.opacity = '0.5';
+    });
+
     const loadingDiv = document.createElement('div'); loadingDiv.className = 'msg agent'; loadingDiv.id = 'chatLoading';
     loadingDiv.innerHTML = '<div class="msg-avatar">🧬</div><div><div class="msg-content"><div class="typing"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div></div></div>';
     chatMessages.appendChild(loadingDiv); scrollChat();
 
-    const formData = new FormData();
-    formData.append('message', text || (chatFile ? '请分析我的数据' : ''));
-    if (chatFile) formData.append('file', chatFile);
-    if (sessionId) formData.append('session_id', sessionId);
-
     try {
         const resp = await fetch('/chat', { method: 'POST', body: formData });
-        const data = await resp.json();
+        let data = {};
+        try { data = await resp.json(); } catch (_) {}
         if (data.session_id) { sessionId = data.session_id; localStorage.setItem(SESSION_KEY, sessionId); }
 
-        document.getElementById('chatLoading').remove();
+        const loading = document.getElementById('chatLoading');
+        if (loading) loading.remove();
+
+        if (!resp.ok || data.error) {
+            const e = data.error || {};
+            const msg = (data.reply || e.message || '分析失败')
+                + (e.request_id ? '\n\nrequest_id: ' + e.request_id : '');
+            addAgentMsg(msg, data.trace, data.duration_ms);
+            return;
+        }
         addAgentMsg(data.reply || '分析完成。', data.trace, data.duration_ms);
-        chatFile = null; chatFileBadge.style.display = 'none'; chatFileInput.value = '';
     } catch (err) {
-        document.getElementById('chatLoading').remove();
+        const loading = document.getElementById('chatLoading');
+        if (loading) loading.remove();
         addChatMsg('网络错误: ' + err.message, 'agent');
     }
+}
+
+async function confirmChatFill() {
+    if (!lastChatRequest) return;
+    addChatMsg('确认使用均值填充，继续分析。', 'user');
+
+    const formData = new FormData();
+    formData.append('message', lastChatRequest.message || '请分析我的数据');
+    if (lastChatRequest.file) formData.append('file', lastChatRequest.file);
+    if (sessionId) formData.append('session_id', sessionId);
+    formData.append('fill_missing', 'true');
+
+    await sendChat(formData);
 }
 
 function addChatMsg(text, role) {
@@ -850,6 +930,13 @@ function addAgentMsg(text, trace, durationMs) {
     let html = '<div class="msg-avatar">🧬</div><div>'
         + '<div class="msg-content">' + mdToHtml(text) + '</div>'
         + '<div class="time">' + timeStr + '</div>';
+
+    // 需要用户确认均值填充
+    if (trace && trace.type === 'confirmation_required') {
+        html += '<button class="btn btn-primary confirm-fill-btn"'
+            + ' style="margin-top:0.5rem;font-size:0.8rem;"'
+            + ' onclick="confirmChatFill()">✓ 确认均值填充并继续</button>';
+    }
 
     // Trace toggle
     if (trace && trace.tool_results) {

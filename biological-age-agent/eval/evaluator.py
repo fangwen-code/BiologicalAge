@@ -15,6 +15,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest import mock
 
 import pandas as pd
 
@@ -23,6 +24,8 @@ _root = Path(__file__).resolve().parent.parent
 if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
+import app.model as model_module
+from app.model import load_model
 from agent.orchestrator import AgentOrchestrator
 from agent.memory import ConversationMemory
 from eval.scenarios import EvalResult, SCENARIOS, TestScenario
@@ -112,18 +115,32 @@ class AgentEvaluator:
         """运行单个测试场景。"""
         try:
             inputs = scenario.input
+            mock_cfg = scenario.mock or {}
 
             # 根据场景参数准备数据
             methylation_data = self._prepare_methylation_data(inputs)
             memory = self._prepare_memory(inputs)
+            user_input = inputs.get("user_input", "分析我的数据")
 
-            # 调用 Agent
-            result = await self.agent.run(
-                user_input="分析我的数据",
-                methylation_data=methylation_data,
-                memory=memory,
-                existing_results=None,
-            )
+            # 模拟模型缺失：把 MODEL_PATH 指向不存在的路径并重置全局 scaler，
+            # 让 load_model() 真实抛出 ModelLoadError，验证类型化错误路由。
+            if mock_cfg.get("model_missing"):
+                import app.model as model_module
+                mock.patch.object(
+                    model_module, "MODEL_PATH", Path("nonexistent_model.pkl")
+                ).start()
+                mock.patch.object(model_module, "scaler", None).start()
+
+            try:
+                # 调用 Agent
+                result = await self.agent.run(
+                    user_input=user_input,
+                    methylation_data=methylation_data,
+                    memory=memory,
+                    existing_results=None,
+                )
+            finally:
+                mock.patch.stopall()
 
             # 校验结果
             details = {
@@ -171,9 +188,18 @@ class AgentEvaluator:
                 "SomeRandomColumn": [1],
             })
 
-        # 正常合成数据
+        # 正常合成数据：优先使用真实模型的 CpG 列名，避免被覆盖率校验拦截
         target_age = inputs.get("target_age", 45.0)
-        return generate_synthetic_methylation(seed=42, target_age=target_age)
+        try:
+            load_model()
+            cpg_names = model_module.train_cpg_names
+        except Exception:
+            cpg_names = None
+        return generate_synthetic_methylation(
+            seed=42,
+            target_age=target_age,
+            cpg_names=cpg_names,
+        )
 
     def _prepare_memory(self, inputs: Dict[str, Any]) -> Optional[ConversationMemory]:
         """根据场景参数准备对话记忆。"""
@@ -185,7 +211,7 @@ class AgentEvaluator:
                 memory.add_turn(
                     f"问题{i + 1}",
                     f"回答{i + 1}",
-                    analysis_type="meth",
+                    analysis_type="prediction_interpretation",
                 )
 
         return memory if turn_count > 0 else None
@@ -198,6 +224,18 @@ class AgentEvaluator:
         mode = expected.get("mode")
         if mode and result.get("mode") != mode:
             return False
+
+        # 检查结果类型（如 follow_up）
+        expected_type = expected.get("expected_type")
+        if expected_type and result.get("type") != expected_type:
+            return False
+
+        # 检查是否真正执行了知识检索（从 trace 的工具调用统计验证，
+        # 避免场景只是"没崩"而实际没走检索）
+        if expected.get("knowledge_retrieved"):
+            usage = result.get("trace", {}).get("tool_usage", {})
+            if usage.get("search_knowledge", 0) < 1:
+                return False
 
         # 检查工具调用（仅当预测成功时）
         tools_called = expected.get("tools_called")

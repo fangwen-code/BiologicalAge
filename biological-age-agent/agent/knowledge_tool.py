@@ -5,8 +5,9 @@
 支持关键词匹配和风险等级匹配两种检索方式。
 """
 
+import math
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 @dataclass
@@ -21,6 +22,9 @@ class KnowledgeEntry:
     journal: str = ""
     link: Optional[str] = None
     category: str = "general"  # mechanism / intervention / risk_factor / lifestyle
+    # 数值主张的年龄差区间（左闭右开），None 表示该端无界。
+    # 用于区间打分：年龄加速落入区间内得分 1.0，区间外线性衰减。
+    age_range: Optional[Tuple[Optional[float], Optional[float]]] = None
 
 
 # ======================================================================
@@ -124,6 +128,7 @@ KNOWLEDGE_BASE: List[KnowledgeEntry] = [
         year=2020,
         journal="Clinical Epigenetics",
         link="https://doi.org/10.1186/s13148-020-00970-z",
+        age_range=(0, 3),  # 轻度加速 2-3 年
     ),
     KnowledgeEntry(
         id="K004",
@@ -139,6 +144,7 @@ KNOWLEDGE_BASE: List[KnowledgeEntry] = [
         year=2023,
         journal="Nature Reviews Endocrinology",
         link="https://doi.org/10.1038/s41574-023-00878-9",
+        age_range=(5, None),  # 显著加速 >5 年
     ),
     KnowledgeEntry(
         id="K005",
@@ -154,6 +160,7 @@ KNOWLEDGE_BASE: List[KnowledgeEntry] = [
         year=2017,
         journal="Aging (Albany NY)",
         link="https://doi.org/10.18632/aging.101168",
+        age_range=(None, 0),  # 负向加速（慢于同龄人）
     ),
     KnowledgeEntry(
         id="K006",
@@ -169,6 +176,7 @@ KNOWLEDGE_BASE: List[KnowledgeEntry] = [
         year=2021,
         journal="Aging (Albany NY)",
         link="https://doi.org/10.18632/aging.202913",
+        age_range=(0, 5),  # 0-5 岁轻度至中等加速
     ),
     KnowledgeEntry(
         id="K018",
@@ -449,6 +457,47 @@ KNOWLEDGE_BASE: List[KnowledgeEntry] = [
 # 检索接口
 # ======================================================================
 
+def _score_knowledge(query: str) -> List[Tuple[KnowledgeEntry, int]]:
+    """基于关键词子串匹配对全部知识条目打分。
+
+    Returns:
+        [(entry, score)]，按关键词得分降序，得分 0 的条目不参与。
+    """
+    query_lower = query.lower()
+    scored: List[Tuple[KnowledgeEntry, int]] = []
+    for entry in KNOWLEDGE_BASE:
+        score = sum(1 for kw in entry.keywords if kw.lower() in query_lower)
+        if score > 0:
+            scored.append((entry, score))
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored
+
+
+def _gap_score(entry: KnowledgeEntry, age_gap: float) -> float:
+    """根据年龄差与条目数值区间的接近程度打分（0~1）。
+
+    落入区间内为 1.0；区间外按线性衰减，每超界 1 年减 1 分，归零为止。
+    无区间或 age_gap 缺失/NaN 时得 0 分（不参与区间排序）。
+    """
+    r = entry.age_range
+    if r is None:
+        return 0.0
+    try:
+        gap = float(age_gap)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(gap):
+        return 0.0
+
+    lo, hi = r
+    lo = -math.inf if lo is None else float(lo)
+    hi = math.inf if hi is None else float(hi)
+    if lo <= gap <= hi:
+        return 1.0
+    dist = max(lo - gap, gap - hi, 0.0)
+    return max(0.0, 1.0 - dist)
+
+
 def search_knowledge(query: str, max_results: int = 3) -> List[KnowledgeEntry]:
     """基于关键词匹配检索知识条目。
 
@@ -459,19 +508,7 @@ def search_knowledge(query: str, max_results: int = 3) -> List[KnowledgeEntry]:
     Returns:
         匹配的知识条目列表。
     """
-    query_lower = query.lower()
-    scored: List[tuple] = []
-
-    for entry in KNOWLEDGE_BASE:
-        score = 0
-        for kw in entry.keywords:
-            if kw.lower() in query_lower:
-                score += 1
-        if score > 0:
-            scored.append((score, entry))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [entry for _, entry in scored[:max_results]]
+    return [entry for entry, _ in _score_knowledge(query)[:max_results]]
 
 
 def search_knowledge_by_risk(
@@ -481,9 +518,14 @@ def search_knowledge_by_risk(
 ) -> List[KnowledgeEntry]:
     """根据年龄加速值和风险等级匹配知识条目。
 
+    总分 = 关键词得分 + 区间接近度得分（_gap_score）。按总分降序取前 max_results。
+    这样既能按风险档位命中主题相关的条目，又能让"越接近该条目所述数值范围"
+    的条目排在前面——例如 age_gap=4.9 时优先推荐">5年显著加速"的 K004，
+    而 age_gap=0.5 时优先推荐"0-5岁轻度加速"的 K006。
+
     Args:
         age_gap: 年龄加速值。
-        risk_level: risk_level: lower / medium / higher risk。
+        risk_level: lower / medium / higher risk。
         max_results: 最多返回的条目数。
 
     Returns:
@@ -496,7 +538,13 @@ def search_knowledge_by_risk(
     else:
         query = "medium risk age acceleration 轻度 干预"
 
-    return search_knowledge(query, max_results=max_results)
+    scored = _score_knowledge(query)
+    ranked = sorted(
+        scored,
+        key=lambda kv: (kv[1] + _gap_score(kv[0], age_gap), kv[1]),
+        reverse=True,
+    )
+    return [entry for entry, _ in ranked[:max_results]]
 
 
 def format_knowledge_reply(entries: List[KnowledgeEntry]) -> str:
@@ -508,8 +556,8 @@ def format_knowledge_reply(entries: List[KnowledgeEntry]) -> str:
     for i, entry in enumerate(entries, 1):
         parts.append(
             f"**[{i}]** {entry.authors} ({entry.year}). "
-            f"*{entry.source_title}*. "
+            f"{entry.source_title}. "
             f"{entry.journal + '. ' if entry.journal else ''}"
-            f"{f'[[链接]]({entry.link})' if entry.link else ''}"
+            f"{entry.link if entry.link else ''}"
         )
     return "\n\n".join(parts)

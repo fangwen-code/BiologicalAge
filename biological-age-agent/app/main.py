@@ -3,12 +3,15 @@ FastAPI 应用入口 —— 生物学年龄预测 API + Agent Chat。
 """
 
 import asyncio
+import hashlib
 import io
 import logging
+import os
+import re
 import time
 import uuid
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,7 +36,13 @@ from app.errors import (
     MissingCpgsError,
     ModelCompatibilityError,
     ModelLoadError,
+    ResultsFileError,
+    SampleNotFoundError,
+    TooManySamplesError,
+    UploadExpiredError,
 )
+from app.results_validation import summarize_rows, validate_results_dataframe
+from app.uploads import get_upload_store
 from app.model import load_model, predict_bio_age
 from app.questionnaire import Questionnaire, QuestionnaireStore, build_personal_query
 from app.utils import generate_demo, read_input_file, read_upload_limited
@@ -54,18 +63,28 @@ app = FastAPI(
     version="2.0.0",
 )
 
+_allowed_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:8000,http://127.0.0.1:8000",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Request-ID"],
 )
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+# auto_reload=True：改模板不必重启；代价是每次渲染检查 mtime
 jinja_env = Environment(
     loader=FileSystemLoader(str(TEMPLATES_DIR)),
-    auto_reload=False,
+    auto_reload=True,
 )
 
 
@@ -83,10 +102,147 @@ def _new_request_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+MAX_SELECTION_SAMPLES = 20
+_RISK_ORDER = {"higher risk": 0, "medium risk": 1, "lower risk": 2, "N/A": 3}
+
+
+def _numeric(value: Any) -> float:
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+def _ordered_rows(rows: list[dict]) -> list[dict]:
+    """选择列表顺序：风险优先，其次年龄差降序。"""
+    return sorted(
+        rows,
+        key=lambda r: (
+            _RISK_ORDER.get(str(r.get("Risk_Level") or "N/A"), 3),
+            -_numeric(r.get("Age_Gap")),
+        ),
+    )
+
+
+_RESELECT_PHRASES = ("换个样本", "换一个样本", "重新选择", "选择其他样本",
+                     "换样本", "其他样本")
+
+
+def _resolve_selection(
+    message: str, rows: list[dict]
+) -> Optional[dict]:
+    """把用户自由文本解析成样本；无法确定时返回 None。
+
+    顺序：精确 ID → 分词匹配 → 序号 → 风险描述。
+    宁可返回 None（走普通问答），也不猜。
+    """
+    text = (message or "").strip()
+    if not text:
+        return None
+    ordered = _ordered_rows(rows)
+
+    for row in rows:
+        if str(row.get("Sample_ID", "")).strip() == text:
+            return row
+
+    tokens = {
+        token.lower()
+        for token in re.findall(r"[\w\-一-鿿]+", text)
+    }
+    if text.lower() in tokens or tokens:
+        matches = [
+            row for row in rows
+            if str(row.get("Sample_ID", "")).strip().lower() in tokens
+        ]
+        if len(matches) == 1:
+            return matches[0]
+
+    ordinal = re.search(r"第\s*(\d+)\s*(?:个|行|条)?", text)
+    if ordinal:
+        index = int(ordinal.group(1)) - 1
+        if 0 <= index < len(ordered):
+            return ordered[index]
+    if re.fullmatch(r"\d+", text):
+        index = int(text) - 1
+        if 0 <= index < len(ordered):
+            return ordered[index]
+
+    if any(keyword in text for keyword in ("风险最高", "最高风险", "最严重")):
+        return ordered[0] if ordered else None
+    if any(keyword in text for keyword in ("风险最低", "最低风险")):
+        return ordered[-1] if ordered else None
+    return None
+
+
+def _pick_row(rows: list[dict], sample_id: Optional[str]) -> dict:
+    if not sample_id:
+        if len(rows) == 1:
+            return rows[0]
+        raise SampleNotFoundError("")
+    target = str(sample_id).strip()
+    for row in rows:
+        if str(row.get("Sample_ID", "")).strip() == target:
+            return row
+    raise SampleNotFoundError(target)
+
+
+def _selection_response(
+    rows: list[dict],
+    upload_id: str,
+    input_kind: str,
+    session_id: str,
+    request_id: str,
+) -> dict:
+    """多样本时返回选择列表；这一步不调用 LLM。"""
+    ordered = _ordered_rows(rows)
+    shown = ordered[:MAX_SELECTION_SAMPLES]
+    samples = summarize_rows(shown)
+
+    lines = [
+        "🧬 **检测到多个样本**",
+        "",
+        f"共 {len(rows)} 个样本，请选择要解读的一个：",
+        "",
+    ]
+    for item in samples:
+        parts = [f"`{item['sample_id']}`"]
+        age = item["predicted_age"]
+        if isinstance(age, (int, float)):
+            parts.append(f"预测 {age:.1f} 岁")
+        if item["risk_level"]:
+            parts.append(f"风险 {item['risk_level']}")
+        if item["data_quality"]:
+            parts.append(f"质量 {item['data_quality']}")
+        lines.append("- " + "，".join(parts))
+
+    if len(rows) > len(samples):
+        lines.append(
+            f"- …其余 {len(rows) - len(samples)} 个样本，"
+            "请直接发送 sample_id 指定"
+        )
+    lines += ["", "选择后只解读这一个样本。"]
+
+    return {
+        "type": "sample_selection_required",
+        "reply": "\n".join(lines),
+        "session_id": session_id,
+        "upload_id": upload_id,
+        "input_kind": input_kind,
+        "sample_count": len(rows),
+        "samples": samples,
+        "request_id": request_id,
+    }
+
+
 def _error_code_for(exc: Exception) -> tuple[int, str]:
     """把类型化异常映射为稳定的 HTTP 状态码 + 业务 code。"""
     if isinstance(exc, ConfirmationRequiredError):
         return 409, "CONFIRMATION_REQUIRED"
+    if isinstance(exc, ResultsFileError):
+        return 400, exc.code
+    if isinstance(exc, UploadExpiredError):
+        return 410, "UPLOAD_EXPIRED"
+    if isinstance(exc, SampleNotFoundError):
+        return 400, "SAMPLE_NOT_FOUND"
+    if isinstance(exc, TooManySamplesError):
+        return 413, "TOO_MANY_SAMPLES"
     if isinstance(exc, FileTooLargeError):
         return 413, "FILE_TOO_LARGE"
     if isinstance(exc, InputValidationError):
@@ -127,6 +283,12 @@ def _error_details(exc: Exception) -> Optional[dict]:
     return None
 
 
+def _debug_errors() -> bool:
+    return os.getenv("DEBUG_ERRORS", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+
+
 def _error_message(exc: Exception) -> str:
     if isinstance(exc, FileTooLargeError):
         return str(exc)
@@ -142,10 +304,16 @@ def _error_message(exc: Exception) -> str:
         MissingCpgsError,
         ModelLoadError,
         ModelCompatibilityError,
+        ResultsFileError,
+        UploadExpiredError,
+        SampleNotFoundError,
+        TooManySamplesError,
     )):
-        return _classify_prediction_error(exc)
+        return str(exc)
     if isinstance(exc, ValueError):
         return "输入数据不合法，请检查文件格式后重试。"
+    if _debug_errors():
+        return f"服务内部错误（{type(exc).__name__}: {exc}）"
     return "服务内部错误，请稍后重试。"
 
 
@@ -178,7 +346,7 @@ def _get_session(session_id: Optional[str] = None) -> ConversationMemory:
     """获取或创建 session 记忆。"""
     if session_id and session_id in sessions:
         return sessions[session_id]
-    new_id = uuid.uuid4().hex[:8]
+    new_id = uuid.uuid4().hex
     sessions[new_id] = ConversationMemory()
     return sessions[new_id]
 
@@ -206,6 +374,41 @@ async def startup():
 @app.get("/", response_class=HTMLResponse)
 async def home():
     return render_template("index.html")
+
+
+@app.get("/healthz")
+async def healthz():
+    """部署自检：当前代码版本、模型状态、Agent/MCP 能力、工具清单。"""
+    import app.model as model_module
+
+    from agent.langchain_agent import is_agent_available
+    from agent.mcp_client import client_backend, is_mcp_available
+    from app.versions import get_versions, kb_path
+
+    registry_tools = sorted(orchestrator.tools.names())
+    try:
+        ui_hash = hashlib.sha256(
+            (TEMPLATES_DIR / "index.html").read_bytes()
+        ).hexdigest()[:8]
+    except OSError:
+        ui_hash = None
+
+    resolved_kb = kb_path()
+    return {
+        "status": "ok",
+        "versions": get_versions(),
+        "ui_hash": ui_hash,
+        "knowledge_base_path": str(resolved_kb) if resolved_kb else None,
+        "model_loaded": model_module.scaler is not None,
+        "features": {
+            "single_sample_chat": True,
+            "sample_selection": True,
+            "agent_tools": is_agent_available(),
+            "mcp": is_mcp_available(),
+            "mcp_backend": client_backend() or None,
+        },
+        "registry_tools": registry_tools,
+    }
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -266,8 +469,8 @@ async def predict(
     except Exception as e:
         status_code, code = _error_code_for(e)
         if status_code >= 500:
-            # 只记录类型与 request_id，不落异常详情，避免用户数据进日志
-            logger.error(
+            # 服务端保留完整堆栈便于排查；响应体默认不暴露细节
+            logger.exception(
                 "predict failed request_id=%s error_type=%s",
                 request_id,
                 type(e).__name__,
@@ -312,35 +515,158 @@ async def chat(
     file: Optional[UploadFile] = File(None),
     session_id: Optional[str] = Form(None),
     fill_missing: Optional[bool] = Form(None),
+    sample_id: Optional[str] = Form(None),
+    upload_id: Optional[str] = Form(None),
 ):
+    """Agent 对话：解读契约是**单样本**。
+
+    - 单样本文件 → 直接解读；
+    - 多样本文件 → 返回 sample_selection_required（0 次 LLM）；
+    - 已预测结果文件 → 校验后同样走选择流程。
+    """
     request_id = _new_request_id()
     t0 = time.time()
     try:
         memory = _get_session(session_id)
         current_sid = next(k for k, v in sessions.items() if v is memory)
 
-        methylation_df = None
-        existing_results = None
-        if file and file.filename:
+        rows: list[dict] = []
+        input_kind = ""
+        current_upload_id = upload_id or ""
+        uploaded_now = False
+
+        if upload_id:
+            entry = get_upload_store().get(upload_id, current_sid)
+            if entry is None:
+                raise UploadExpiredError()
+            rows = list(entry.rows)
+            input_kind = entry.source
+        elif file and file.filename:
+            uploaded_now = True
             content = await read_upload_limited(file)
-            if len(content) > 0:
-                df = read_input_file(content, file.filename)
-                # 判断是否为预测结果文件（有 Predicted_Age 列）
-                if "Predicted_Age" in df.columns:
-                    existing_results = df.to_dict(orient="records")
-                else:
-                    methylation_df = df
+            if not content:
+                raise FileParseError("文件为空，请检查后重新上传")
+            df = read_input_file(content, file.filename)
+            if "Predicted_Age" in df.columns:
+                # 已预测结果文件：校验后直接作为候选
+                rows = validate_results_dataframe(df)
+                input_kind = "result"
+            else:
+                try:
+                    result_df = await asyncio.to_thread(
+                        predict_bio_age, df, fill_missing
+                    )
+                except ConfirmationRequiredError as e:
+                    report = getattr(e, "report", None)
+                    confirmation = getattr(report, "confirmation", None)
+                    if confirmation is not None:
+                        memory.set_pending_confirmation(
+                            confirmation.model_dump()
+                        )
+                    reply = _classify_prediction_error(e)
+                    get_metrics().record_error(
+                        "chat", "CONFIRMATION_REQUIRED"
+                    )
+                    get_metrics().record_http_request(
+                        "chat", "200", (time.time() - t0) * 1000
+                    )
+                    return {
+                        "reply": reply,
+                        "session_id": current_sid,
+                        "type": "confirmation_required",
+                        "confirmation": (
+                            confirmation.model_dump()
+                            if confirmation is not None
+                            else None
+                        ),
+                        "trace": {
+                            "type": "confirmation_required",
+                            "mode": "prediction_interpretation",
+                        },
+                        "request_id": request_id,
+                    }
+                rows = result_df.to_dict(orient="records")
+                input_kind = "prediction"
 
-        result = await orchestrator.run(
-            user_input=message,
-            methylation_data=methylation_df,
-            memory=memory,
-            existing_results=existing_results,
-            questionnaire_store=questionnaire_store,
-            fill_missing=fill_missing,
-        )
+            if len(rows) > 1:
+                current_upload_id = get_upload_store().put(
+                    current_sid, input_kind, rows
+                )
+                memory.facts.pending_upload_id = current_upload_id
+            else:
+                memory.facts.pending_upload_id = ""
 
-        reply = _format_agent_reply(result, methylation_df is not None)
+        # 没有显式 upload_id 时，回退到本会话最近一次待选择的上传
+        if not rows and not uploaded_now and memory.facts.pending_upload_id:
+            entry = get_upload_store().get(
+                memory.facts.pending_upload_id, current_sid
+            )
+            if entry is not None:
+                rows = list(entry.rows)
+                input_kind = entry.source
+                current_upload_id = entry.upload_id
+            else:
+                memory.facts.pending_upload_id = ""
+
+        if not rows:
+            result = await orchestrator.run(user_input=message, memory=memory)
+        else:
+            target = None
+            if sample_id:
+                target = _pick_row(rows, sample_id)
+            elif len(rows) == 1:
+                target = rows[0]
+            else:
+                wants_list = any(
+                    phrase in message for phrase in _RESELECT_PHRASES
+                )
+                if not wants_list:
+                    target = _resolve_selection(message, rows)
+                if target is None and (uploaded_now or wants_list):
+                    get_metrics().record_http_request(
+                        "chat", "200", (time.time() - t0) * 1000
+                    )
+                    return _selection_response(
+                        rows=rows,
+                        upload_id=current_upload_id,
+                        input_kind=input_kind,
+                        session_id=current_sid,
+                        request_id=request_id,
+                    )
+
+            if target is None and not memory.facts.sample_id:
+                # 尚未选择过样本：始终返回选择列表，避免误答“请上传文件”
+                get_metrics().record_http_request(
+                    "chat", "200", (time.time() - t0) * 1000
+                )
+                return _selection_response(
+                    rows=rows,
+                    upload_id=current_upload_id,
+                    input_kind=input_kind,
+                    session_id=current_sid,
+                    request_id=request_id,
+                )
+
+            if target is None:
+                # 已绑定样本后，无关问题走普通问答/Agent
+                result = await orchestrator.run(
+                    user_input=message, memory=memory
+                )
+            else:
+                memory.bind_sample(str(target.get("Sample_ID", "")))
+                result = await orchestrator.run(
+                    user_input=message,
+                    existing_results=[target],
+                    memory=memory,
+                    questionnaire_store=questionnaire_store,
+                    mode_hint=(
+                        "prediction_interpretation"
+                        if input_kind == "prediction"
+                        else "result_interpretation"
+                    ),
+                )
+
+        reply = _format_agent_reply(result, bool(rows))
         memory.add_turn(message, reply, analysis_type=result.get("mode"))
 
         # 预测失败/待确认不会抛异常，但应作为业务错误暴露出来
@@ -356,6 +682,8 @@ async def chat(
         return {
             "reply": reply,
             "session_id": current_sid,
+            "sample_id": memory.facts.sample_id or None,
+            "upload_id": current_upload_id or None,
             "trace": result,
             "duration_ms": round(duration_ms, 1),
             "request_id": request_id,
@@ -363,7 +691,7 @@ async def chat(
 
     except Exception as e:
         if _error_code_for(e)[0] >= 500:
-            logger.error(
+            logger.exception(
                 "chat failed request_id=%s error_type=%s",
                 request_id,
                 type(e).__name__,
@@ -374,18 +702,23 @@ async def chat(
         )
         get_metrics().record_error("chat", code)
         message = _error_message(e)
-        return {
-            "reply": message,
-            "session_id": session_id or "",
-            "trace": {},
-            "request_id": request_id,
-            "error": {
-                "code": code,
-                "message": message,
-                "details": _error_details(e),
+        # 业务错误用真实状态码；前端同时兼容 200 + error 的旧格式
+        return JSONResponse(
+            status_code=status_code,
+            content={
+                "reply": message,
+                "session_id": session_id or "",
+                "trace": {},
                 "request_id": request_id,
+                "error": {
+                    "code": code,
+                    "message": message,
+                    "details": _error_details(e),
+                    "request_id": request_id,
+                },
             },
-        }
+            headers={"X-Request-ID": request_id},
+        )
 
 
 def _format_agent_reply(result: dict, has_file: bool) -> str:
@@ -419,12 +752,18 @@ def _format_agent_reply(result: dict, has_file: bool) -> str:
             "我会为你预测生物学年龄并生成分析报告。"
         )
 
+    quality_line = _quality_line(result)
+
     # LLM 报告优先
     llm_report = result.get("llm_report")
     if llm_report and result.get("report_source") == "llm":
         ktext = result.get("knowledge_text", "")
-        reply = llm_report + ("\n\n" + ktext if ktext else "")
-        return demo_prefix + reply
+        parts = [llm_report]
+        if quality_line:
+            parts.append(quality_line)
+        if ktext:
+            parts.append(ktext)
+        return demo_prefix + "\n\n".join(parts)
 
     # 模板兜底
     tool_data = result.get("tool_results", {})
@@ -445,6 +784,8 @@ def _format_agent_reply(result: dict, has_file: bool) -> str:
     import datetime
     today = datetime.date.today().strftime("%Y-%m-%d")
     lines = [f"📊 **分析结果（{today}）**\n"]
+    if quality_line:
+        lines.append(f"> {quality_line}\n")
 
     for i, row in enumerate(rows):
         sid = (
@@ -474,6 +815,39 @@ def _format_agent_reply(result: dict, has_file: bool) -> str:
         lines.append(ktext)
 
     return demo_prefix + "\n".join(lines).strip()
+
+
+def _quality_line(result: dict) -> str:
+    """统一数据质量展示：与 Excel/报告使用同一组字段。"""
+    data = result.get("tool_results", {}).get("methylation_clock")
+    if isinstance(data, dict):
+        rows = [data]
+    elif isinstance(data, list):
+        rows = data
+    else:
+        return ""
+    if not rows or not isinstance(rows[0], dict):
+        return ""
+
+    row = rows[0]
+    parts = []
+    grade = row.get("Data_Quality")
+    coverage = row.get("CPG_Coverage")
+    missing = row.get("Missing_CpGs")
+    imputed = row.get("Imputed_CpGs")
+
+    if grade:
+        parts.append(f"等级 {grade}")
+    if isinstance(coverage, (int, float)):
+        parts.append(f"覆盖率 {coverage:.2%}")
+    if isinstance(missing, (int, float)) and missing:
+        parts.append(f"未检出 {int(missing)} 个位点")
+    if isinstance(imputed, (int, float)) and imputed:
+        parts.append(f"填充 {int(imputed)} 个值")
+
+    if not parts:
+        return ""
+    return "数据质量：" + "，".join(parts)
 
 
 def _demo_prefix(result: dict) -> str:

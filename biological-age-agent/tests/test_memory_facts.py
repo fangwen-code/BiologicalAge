@@ -49,6 +49,40 @@ def test_compression_does_not_clear_facts():
     assert memory.facts.last_analysis.sample_ids == ["S1"]
 
 
+def test_analysis_history_appends_and_caps():
+    from agent.memory import MAX_ANALYSES
+
+    memory = ConversationMemory()
+    for i in range(MAX_ANALYSES + 3):
+        memory.update_analysis([
+            {
+                "Sample_ID": f"S{i}",
+                "Predicted_Age": 40.0 + i,
+                "Risk_Level": "medium risk",
+            }
+        ])
+
+    assert len(memory.facts.analyses) == MAX_ANALYSES
+    # last_analysis 由 analyses 派生，不是独立字段
+    assert memory.facts.last_analysis.sample_ids == [
+        f"S{MAX_ANALYSES + 2}"
+    ]
+
+
+def test_pending_confirmation_set_and_clear():
+    memory = ConversationMemory()
+    memory.set_pending_confirmation({
+        "missing_cpg_count": 3,
+        "coverage": 0.9,
+        "imputed_count": 6,
+    })
+    assert memory.facts.pending_confirmation["missing_cpg_count"] == 3
+    assert "created_at" in memory.facts.pending_confirmation
+
+    memory.clear_pending_confirmation()
+    assert memory.facts.pending_confirmation == {}
+
+
 def test_context_contains_structured_facts():
     memory = ConversationMemory()
     memory.update_analysis([

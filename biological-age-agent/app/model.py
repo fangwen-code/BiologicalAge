@@ -447,6 +447,7 @@ def predict_bio_age(
             "Risk_Level": risk,
             "Clinical_Suggestion": suggestion,
             "Imputed_CpGs": int(imputed_per_sample.iloc[i]),
+            "Missing_CpGs": report.quality.missing_cpg_count,
             "CPG_Coverage": report.quality.cpg_coverage,
             "Data_Quality": report.quality.grade,
             "Is_Demo": bundle.is_demo,

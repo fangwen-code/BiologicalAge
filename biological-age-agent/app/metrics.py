@@ -48,6 +48,18 @@ class Metrics(ABC):
         ...
 
     @abstractmethod
+    def record_tool_call(self, tool: str, status: str) -> None:
+        ...
+
+    @abstractmethod
+    def record_report_source(self, source: str) -> None:
+        ...
+
+    @abstractmethod
+    def record_grounding_failure(self, reason: str) -> None:
+        ...
+
+    @abstractmethod
     def record_feedback(self, rating: str) -> None:
         ...
 
@@ -83,6 +95,9 @@ class InMemoryMetrics(Metrics):
             self._status: Dict[str, int] = {}
             self._feedback = {"positive": 0, "negative": 0}
             self._errors: Dict[str, int] = {}
+            self._tools: Dict[str, Dict[str, int]] = {}
+            self._report_sources: Dict[str, int] = {}
+            self._grounding_failures: Dict[str, int] = {}
             self._llm = {
                 "calls": 0,
                 "failures": 0,
@@ -136,6 +151,23 @@ class InMemoryMetrics(Metrics):
                 self._finish_reasons.get(reason, 0) + 1
             )
 
+    def record_tool_call(self, tool: str, status: str) -> None:
+        with self._lock:
+            stats = self._tools.setdefault(tool, {"success": 0, "error": 0})
+            stats[status] = stats.get(status, 0) + 1
+
+    def record_report_source(self, source: str) -> None:
+        with self._lock:
+            self._report_sources[source] = (
+                self._report_sources.get(source, 0) + 1
+            )
+
+    def record_grounding_failure(self, reason: str) -> None:
+        with self._lock:
+            self._grounding_failures[reason] = (
+                self._grounding_failures.get(reason, 0) + 1
+            )
+
     def record_feedback(self, rating: str) -> None:
         with self._lock:
             self._feedback[rating] = self._feedback.get(rating, 0) + 1
@@ -183,6 +215,9 @@ class InMemoryMetrics(Metrics):
                 },
                 "status": dict(self._status),
                 "errors": dict(self._errors),
+                "tools": {name: dict(s) for name, s in self._tools.items()},
+                "report_sources": dict(self._report_sources),
+                "grounding_failures": dict(self._grounding_failures),
                 "llm": llm,
             }
 
@@ -249,6 +284,24 @@ class PrometheusMetrics(Metrics):
             ),
             registry=self._registry,
         )
+        self._tools = Counter(
+            "bio_age_tool_calls_total",
+            "Tool calls by status",
+            ["tool", "status"],
+            registry=self._registry,
+        )
+        self._report_source = Counter(
+            "bio_age_report_source_total",
+            "Report source (llm or template)",
+            ["source"],
+            registry=self._registry,
+        )
+        self._grounding_failures = Counter(
+            "bio_age_grounding_failures_total",
+            "Grounding validation failures",
+            ["reason"],
+            registry=self._registry,
+        )
         self._feedback = Counter(
             "bio_age_feedback_total",
             "User feedback",
@@ -297,6 +350,15 @@ class PrometheusMetrics(Metrics):
         )
         self._llm_cost.labels(model=model).inc(estimated_cost)
         self._llm_latency.labels(model=model).observe(latency_ms / 1000.0)
+
+    def record_tool_call(self, tool: str, status: str) -> None:
+        self._tools.labels(tool=tool, status=status).inc()
+
+    def record_report_source(self, source: str) -> None:
+        self._report_source.labels(source=source).inc()
+
+    def record_grounding_failure(self, reason: str) -> None:
+        self._grounding_failures.labels(reason=reason).inc()
 
     def record_feedback(self, rating: str) -> None:
         self._feedback.labels(rating=rating).inc()

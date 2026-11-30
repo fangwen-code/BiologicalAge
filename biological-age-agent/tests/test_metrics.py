@@ -44,6 +44,22 @@ def test_memory_metrics_snapshot_and_render():
     assert json.loads(body)["llm"]["calls"] == 1
 
 
+def test_memory_metrics_tracks_tools_sources_and_grounding():
+    m = InMemoryMetrics()
+    m.record_tool_call("search_knowledge", "success")
+    m.record_tool_call("search_knowledge", "success")
+    m.record_tool_call("compare_with_last_analysis", "error")
+    m.record_report_source("llm")
+    m.record_report_source("template")
+    m.record_grounding_failure("mismatch")
+
+    snap = m.snapshot()
+    assert snap["tools"]["search_knowledge"] == {"success": 2, "error": 0}
+    assert snap["tools"]["compare_with_last_analysis"]["error"] == 1
+    assert snap["report_sources"] == {"llm": 1, "template": 1}
+    assert snap["grounding_failures"] == {"mismatch": 1}
+
+
 def test_factory_defaults_to_memory(monkeypatch):
     monkeypatch.setenv("METRICS_BACKEND", "memory")
     reset_metrics()

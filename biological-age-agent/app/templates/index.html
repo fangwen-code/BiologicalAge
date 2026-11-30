@@ -818,6 +818,7 @@ const SESSION_KEY = 'ea_session_id';
 let sessionId = localStorage.getItem(SESSION_KEY) || '';
 let chatFile = null;
 let lastChatRequest = null;
+let pendingUploadId = '';
 
 const chatMessages = document.getElementById('chatMessages');
 const chatInput = document.getElementById('chatInput');
@@ -855,10 +856,15 @@ async function doSend() {
         file: chatFile,
     };
 
+    if (chatFile) pendingUploadId = '';
+
     const formData = new FormData();
     formData.append('message', lastChatRequest.message);
     if (chatFile) formData.append('file', chatFile);
     if (sessionId) formData.append('session_id', sessionId);
+    if (pendingUploadId && !chatFile) {
+        formData.append('upload_id', pendingUploadId);
+    }
 
     await sendChat(formData);
     chatFile = null; chatFileBadge.style.display = 'none'; chatFileInput.value = '';
@@ -884,6 +890,11 @@ async function sendChat(formData) {
         const loading = document.getElementById('chatLoading');
         if (loading) loading.remove();
 
+        if (data.type === 'sample_selection_required') {
+            addSelectionMsg(data);
+            return;
+        }
+
         if (!resp.ok || data.error) {
             const e = data.error || {};
             const msg = (data.reply || e.message || '分析失败')
@@ -891,12 +902,80 @@ async function sendChat(formData) {
             addAgentMsg(msg, data.trace, data.duration_ms);
             return;
         }
-        addAgentMsg(data.reply || '分析完成。', data.trace, data.duration_ms);
+        if (data.upload_id) pendingUploadId = data.upload_id;
+        addAgentMsg(data.reply || '分析完成。', data.trace, data.duration_ms,
+            data.upload_id);
     } catch (err) {
         const loading = document.getElementById('chatLoading');
         if (loading) loading.remove();
         addChatMsg('网络错误: ' + err.message, 'agent');
     }
+}
+
+function addSelectionMsg(data) {
+    if (data.upload_id) pendingUploadId = data.upload_id;
+
+    const div = document.createElement('div');
+    div.className = 'msg agent';
+
+    const avatar = document.createElement('div');
+    avatar.className = 'msg-avatar';
+    avatar.textContent = '🧬';
+
+    const wrap = document.createElement('div');
+    const content = document.createElement('div');
+    content.className = 'msg-content';
+    content.innerHTML = mdToHtml(data.reply || '');
+    wrap.appendChild(content);
+
+    if (Array.isArray(data.samples) && data.samples.length) {
+        const bar = document.createElement('div');
+        bar.style.cssText =
+            'margin-top:0.5rem;display:flex;flex-wrap:wrap;gap:0.35rem;';
+        data.samples.forEach(s => {
+            const btn = document.createElement('button');
+            btn.className = 'btn btn-secondary';
+            btn.style.cssText = 'font-size:0.78rem;padding:0.25rem 0.6rem;';
+            btn.textContent = s.sample_id
+                + (s.risk_level ? ' · ' + s.risk_level : '');
+            btn.addEventListener('click', () => {
+                selectSample(data.upload_id, s.sample_id);
+            });
+            bar.appendChild(btn);
+        });
+        wrap.appendChild(bar);
+    }
+
+    const time = document.createElement('div');
+    time.className = 'time';
+    time.textContent = new Date().toLocaleTimeString('zh-CN', {
+        hour: '2-digit', minute: '2-digit',
+    });
+    wrap.appendChild(time);
+
+    div.appendChild(avatar);
+    div.appendChild(wrap);
+    chatMessages.appendChild(div);
+    scrollChat();
+}
+
+async function selectSample(uploadId, sampleId) {
+    addChatMsg('解读样本 ' + sampleId, 'user');
+    const formData = new FormData();
+    formData.append('message', '解读样本 ' + sampleId);
+    formData.append('upload_id', uploadId);
+    formData.append('sample_id', sampleId);
+    if (sessionId) formData.append('session_id', sessionId);
+    await sendChat(formData);
+}
+
+async function requestReselect(uploadId) {
+    addChatMsg('换个样本', 'user');
+    const formData = new FormData();
+    formData.append('message', '换个样本');
+    formData.append('upload_id', uploadId);
+    if (sessionId) formData.append('session_id', sessionId);
+    await sendChat(formData);
 }
 
 async function confirmChatFill() {
@@ -922,7 +1001,7 @@ function addChatMsg(text, role) {
     chatMessages.appendChild(div); scrollChat();
 }
 
-function addAgentMsg(text, trace, durationMs) {
+function addAgentMsg(text, trace, durationMs, uploadId) {
     const div = document.createElement('div'); div.className = 'msg agent';
     const now = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
     let timeStr = now;
@@ -954,6 +1033,13 @@ function addAgentMsg(text, trace, durationMs) {
             });
             html += '</div>';
         }
+    }
+
+    // 换一个样本（仅多样本解读后出现）
+    if (uploadId && trace && trace.tool_results) {
+        html += '<button class="btn btn-secondary"'
+            + ' style="margin-top:0.4rem;font-size:0.78rem;padding:0.25rem 0.6rem;"'
+            + ' onclick="requestReselect(\'' + uploadId + '\')">↺ 换一个样本</button>';
     }
 
     // Feedback buttons
@@ -1031,6 +1117,11 @@ function mdToHtml(text) {
         .replace(/\n/g, '<br>');
 }
 </script>
+
+<footer style="max-width:1100px;margin:1.5rem auto 2rem;padding:0 1rem;
+               color:var(--text-muted);font-size:0.78rem;text-align:center;">
+    本工具仅用于科研/健康科普，不构成医疗诊断或治疗建议。请勿上传可识别个人身份的健康数据。
+</footer>
 
 </body>
 </html>

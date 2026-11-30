@@ -73,7 +73,7 @@ def parse_report_json(text: str) -> StructuredReport:
         GroundingError: 无 JSON、JSON 非法或结构不符合 Schema。
     """
     if not text or not text.strip():
-        raise GroundingError("LLM 报告为空，降级到模板")
+        raise GroundingError("LLM 报告为空，降级到模板", reason="empty")
 
     content = text.strip()
     fence = re.search(r"```(?:json)?\s*(.*?)```", content, re.DOTALL)
@@ -83,17 +83,21 @@ def parse_report_json(text: str) -> StructuredReport:
     start = content.find("{")
     end = content.rfind("}")
     if start == -1 or end == -1 or end <= start:
-        raise GroundingError("LLM 报告未包含 JSON，降级到模板")
+        raise GroundingError("LLM 报告未包含 JSON，降级到模板", reason="parse")
 
     try:
         data = json.loads(content[start:end + 1])
     except json.JSONDecodeError as e:
-        raise GroundingError(f"LLM 报告 JSON 解析失败: {e}")
+        raise GroundingError(
+            f"LLM 报告 JSON 解析失败: {e}", reason="parse"
+        )
 
     try:
         return StructuredReport(**data)
     except Exception as e:
-        raise GroundingError(f"LLM 报告结构不合法: {e}")
+        raise GroundingError(
+            f"LLM 报告结构不合法: {e}", reason="schema"
+        )
 
 
 def validate_report(

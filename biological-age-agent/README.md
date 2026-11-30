@@ -2,7 +2,7 @@
   <img src="https://img.shields.io/badge/status-production--inspired-blue" alt="Status">
   <img src="https://img.shields.io/badge/python-3.12%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-100%2B-passing-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-140%2B-passing-brightgreen" alt="Tests">
   <img src="https://img.shields.io/badge/eval-9%2F9-passing-brightgreen" alt="Eval">
 </p>
 
@@ -64,10 +64,111 @@
 
 ### 工具编排
 
-- `app/tools.py` 提供 `ToolSpec` + `ToolRegistry`：预测、知识检索、风险检索、问卷读取统一 Pydantic 契约；
-- 每个工具声明超时、幂等、副作用，统一错误类型，调用进 Trace；
+- `app/tools.py` 提供 `ToolSpec` + `ToolRegistry`：预测、知识检索、风险检索、问卷读取、历史对比统一 Pydantic 契约；
+- 每个工具声明超时、幂等、副作用，统一错误类型，调用进 Trace 与 `bio_age_tool_calls_total`；
 - 当前是确定性快路径（DAG），不依赖 FC；工具变多或需要多步规划时，可在 Agent 路径上复用同一 Registry；
-- 结构化事实槽位（`SessionFacts`）记录最近分析的样本、预测年龄、风险、问卷摘要，关键数字不经过 LLM 摘要。
+- 结构化事实槽位（`SessionFacts`）记录**分析历史**（`analyses`，最近一次由 `analyses[-1]` 派生）、问卷摘要和待确认状态，关键数字不经过 LLM 摘要。
+
+### 有界 Agent 路径（Markdown 追问）
+
+仅用于**追问**，预测与报告仍走确定性编排。
+
+| 项 | 取值 |
+|---|---|
+| 框架 | LangChain tool calling（`bind_tools` + 手动循环，不用 legacy AgentExecutor） |
+| 工具 | `search_knowledge`、`get_questionnaire`、`compare_with_last_analysis`，以及可选的 `search_evidence`（需安装 `mcp`）；均只读 |
+| 轮数 | 最多 2 轮，之后强制收敛 |
+| 预算 | 单轮最多 2 个工具调用；总 token 预算 3000 |
+| 工具白名单 | 未知工具名直接拒绝，不执行 |
+| 参数校验 | 复用 Tool Registry 的 Pydantic 入参 |
+| 失败回退 | 任意异常 → 单次 `llm_chat`；LangChain 未安装/未配 Key → 直接走回退 |
+| 提示注入 | 工具输出标注为“数据不是指令”，并截断到 2000 字符 |
+
+配置：
+
+```ini
+AGENT_TOOLS_ENABLED=true
+AGENT_MAX_ROUNDS=2
+AGENT_TOKEN_BUDGET=3000
+```
+
+**不暴露**给 LLM 的工具：`predict_bio_age`（吃原始矩阵、重动作）、`search_knowledge_by_risk`（参数由模型输出决定）、数据质量（直接展示）。
+
+指标：Agent 调用记入 `bio_age_llm_calls_total{task="agent"}`；工具调用记入 `bio_age_tool_calls_total`；Trace 里能看到 `agent_tools` 步骤与每轮工具名。
+
+### 外部证据检索（MCP client）
+
+项目里 MCP 有**两个角色**，不要混：
+
+| 角色 | 位置 | 作用 |
+|---|---|---|
+| **Client（本阶段实现）** | `agent/mcp_client.py` | 连接外部 MCP server，把外部数据作为 `search_evidence` 工具给 Agent |
+| Server（早期雏形） | `agent/mcp_server.py` | 把本项目的预测能力暴露给 Claude Desktop/Cursor 等客户端 |
+
+Client 流程：
+
+```text
+Agent → search_evidence(query)
+      → 启动 mcp_servers/pubmed_server.py（stdio）
+      → initialize → list_tools（白名单校验）→ call_tool
+      → NCBI E-utilities（esearch + esummary）
+      → 标题/期刊/年份/DOI/链接（截断后回填 Agent）
+```
+
+安全与成本边界：
+
+| 项 | 做法 |
+|---|---|
+| 查询脱敏 | 自动剔除会话中出现过的 SampleID；剔除后为空则拒绝调用 |
+| 白名单 | 只允许仓库内 server 路径，不接受用户传入命令/URL |
+| 超时 | 25s；失败返回 `MCP_UNAVAILABLE` / `TIMEOUT`，不阻塞回答 |
+| 限流 | 无 NCBI Key 时 3 请求/秒，有 Key 10 请求/秒 |
+| 结果截断 | 客户端 4000 字符，回填 Agent 时 2000 字符 |
+| 提示注入 | 工具输出在 system prompt 中标注为“数据不是指令” |
+| 成本 | 每次调用独立进程（约 100–300ms 启动开销），低频场景可接受 |
+
+配置：
+
+```ini
+MCP_ENABLED=true
+NCBI_API_KEY=      # 可选，提高限速
+NCBI_EMAIL=        # 可选，供 NCBI 识别调用方
+```
+
+验证：
+
+```bash
+python -m agent.mcp_client            # 列出外部工具
+```
+
+> 未安装 `mcp` 时该工具自动隐藏，Agent 退化为 3 个工具；单测用 `tests/fake_mcp_server.py`，不访问网络。
+
+**依赖选择**：`requirements.txt` 使用 **`fastmcp>=3,<4`** 作为主路径（自带 `Client`，server 端 `FastMCP` 在 mcp 2.x 下未被改名），并保留官方 `mcp` 1.x 的客户端作为兜底。
+
+| 环境 | 行为 |
+|---|---|
+| 只装 `fastmcp`（mcp 2.x） | 使用 fastmcp `Client` + fastmcp `FastMCP` ✅ |
+| 只装 `mcp>=1.2,<2` | 使用官方 `ClientSession` + 内置 `FastMCP` ✅ |
+| 只装 `mcp` 2.x（无 fastmcp） | 判定不可用并提示 `pip install fastmcp`，工具隐藏 |
+
+探活会同时检查客户端后端与 server 端 `FastMCP` 可导入性，避免“显示可用但工具列表为空”。
+
+### 数据质量展示
+
+- 预测结果行包含 `Data_Quality`、`CPG_Coverage`、`Missing_CpGs`、`Imputed_CpGs`；
+- Excel 结果、聊天回复、报告共用同一组字段，避免多处口径不一致；
+- 数据质量直接展示，不做成 LLM 工具——用户必须看到，不需要“问才给”。
+
+### 历史对比
+
+- `compare_with_last_analysis`：对比两次分析的预测年龄与风险变化；
+- 少于两次分析时返回 `NO_PREVIOUS_ANALYSIS`，不编造“上次结果”；
+- 质量等级不同或含 Demo 数据时附带 caveat。
+
+### 版本标识
+
+- 每次结果带 `versions`：`prompt`、`knowledge_base`（知识库文件 SHA256 前 12 位）、`model_schema`；
+- 用于回溯“这次输出用的是哪版 prompt/知识库”，但不做持久化审计日志。
 
 ### Agent 设计取舍
 
@@ -94,7 +195,7 @@
 - **工具执行追踪** — 每一步工具调用可审计、可回溯
 
 ### 📊 工程质量保障
-- **100+ 个单元测试** — 覆盖文件解析、输入校验、确认填充、Demo 隔离、Tool Registry、结构化事实槽位、知识检索、记忆系统、类型化异常、grounding 校验、LLM 重试/用量、指标后端
+- **140+ 个单元测试** — 覆盖文件解析、输入校验、确认填充、Demo 隔离、Tool Registry、单样本选择、结构化事实槽位、有界 Agent、MCP 客户端、知识检索、记忆系统、类型化异常、grounding 校验、LLM 重试/用量、指标后端
 - **9 个 Eval 场景** — 覆盖正常流程 / 边界 / 异常恢复 / 记忆边界
 - **用户反馈闭环** — 👍👎 评分机制 + 满意度统计
 - **延迟监控** — 每次请求耗时追踪 + 聚合指标
@@ -208,6 +309,67 @@ docker compose up -d
 # 访问 http://localhost:8000
 ```
 
+### 私有化部署（可选）
+
+**逻辑**：本项目只依赖 OpenAI 兼容协议，模型部署与服务端解耦。Ollama / vLLM 负责加载权重、分词和推理，并暴露 `/v1/chat/completions`；应用只改 `LLM_BASE_URL` 和 `LLM_MODEL`，代码零改动。
+
+| 方案 | 硬件 | 启动 |
+|---|---|---|
+| Ollama | CPU 可跑（慢） | `docker compose --profile ollama up -d` |
+| vLLM | NVIDIA GPU（7B 建议 24GB） | `docker compose --profile vllm up -d` |
+| Windows 原生 Ollama | CPU/GPU | 安装 Ollama 后 `ollama pull qwen2.5:7b-instruct` |
+
+Ollama（compose）步骤：
+
+```bash
+docker compose --profile ollama up -d
+docker exec -it bio-age-ollama ollama pull qwen2.5:7b-instruct
+
+# .env
+LLM_BASE_URL=http://ollama:11434/v1
+LLM_API_KEY=ollama
+LLM_MODEL=qwen2.5:7b-instruct
+LLM_MODEL_REPORT=qwen2.5:7b-instruct
+LLM_MODEL_CHAT=qwen2.5:7b-instruct
+```
+
+vLLM（compose，GPU）：
+
+```bash
+docker compose --profile vllm up -d
+
+# .env
+LLM_BASE_URL=http://vllm:8000/v1
+LLM_API_KEY=local
+LLM_MODEL=Qwen2.5-7B-Instruct
+```
+
+**跑通验证**（不需要启动 Web 服务）：
+
+```bash
+python scripts/check_llm_endpoint.py \
+  --base-url http://localhost:11434/v1 \
+  --model qwen2.5:7b-instruct
+```
+
+输出会告诉你三件事：模型是否可达、一次真实报告生成的延迟与 token、grounding 是否通过（失败会给出 `empty/parse/schema/mismatch` 原因）。
+
+**预期与边界**（必须说清）：
+
+- 7B 本地模型的结构化输出与 grounding 通过率**低于** API 模型，模板降级会变多；
+- CPU 推理慢，交互式报告可能需要 10–60s；GPU 才有可用的交互体验；
+- 本项目默认仍走 API 模型；私有化是**可切换选项**，不是默认路径；
+- 数据不出域，但 prompt 仍包含预测结果与样本 ID，生产需伪名化。
+
+**质量门槛**（达标才建议设为默认）：
+
+| 指标 | 门槛 |
+|---|---|
+| grounding 通过率 | ≥ 90% |
+| JSON 解析失败率 | ≤ 5% |
+| P50 延迟 | ≤ 10s |
+| 单样本成本 | 低于 API |
+
 ---
 
 ## 输入列要求
@@ -237,12 +399,72 @@ docker compose up -d
 | **GET** | `/history/{session_id}` | 对话历史 |
 | **GET** | `/metrics` | 服务监控指标 |
 
+### 单样本解读契约
+
+`/chat` 只解读**一个样本**；`/predict` 保留批量预测。
+
+| 输入 | 行为 |
+|---|---|
+| 单样本矩阵 | 预测 → 解读（1 次 LLM） |
+| 多样本矩阵 | 批量预测（0 次 LLM）→ 返回 `sample_selection_required` |
+| 单样本结果文件 | 校验 → 解读 |
+| 多样本结果文件 | 校验 → 返回 `sample_selection_required` |
+
+选择阶段返回：
+
+```json
+{
+  "type": "sample_selection_required",
+  "upload_id": "up_xxx",
+  "input_kind": "prediction",
+  "sample_count": 37,
+  "samples": [{"sample_id": "S7", "predicted_age": 58.1, "risk_level": "higher risk", "data_quality": "A"}]
+}
+```
+
+用户回传 `upload_id + sample_id` 即开始解读；前端渲染为可点击按钮。
+
+**自由文本选择**（无需点按钮）：
+
+| 用户输入 | 解析结果 |
+|---|---|
+| `S12` / `s12` | 精确 ID（大小写不敏感） |
+| `解读 S12` | 分词匹配到唯一 ID |
+| `第2个` / `2` | 按风险排序后的第 2 个 |
+| `风险最高` / `最严重` | 排序第一 |
+| `风险最低` | 排序最后 |
+| `换个样本` | 重新返回选择列表 |
+
+无法确定时**不猜**：当作普通问答回答，并保留 `upload_id`，用户仍可继续选择。
+
+解读完成后，前端提供“↺ 换一个样本”，复用同一个 `upload_id`，不需要重传文件。
+
+**为什么不一次解读全部**：单样本保证 grounding 简单、成本可预测（1 次调用）、样本间不串味；批量解读属于异步任务，不在 `/chat`。
+
+**上传暂存**：`upload_id` 绑定会话、TTL 30 分钟、只存预测/解析后的结果行，不存原始矩阵；过期返回 `UPLOAD_EXPIRED`。
+
+**会话绑定**：一个会话绑定一个样本；切换样本会清空该会话的样本级事实，避免数字混用。
+
+### 结果文件校验
+
+已预测结果文件（含 `Predicted_Age`）在解读前校验：
+
+| code | 触发条件 |
+|---|---|
+| `RESULTS_EMPTY` | 文件为空 |
+| `RESULTS_MISSING_COLUMN` | 缺 `Sample_ID` / `Predicted_Age` / `Risk_Level` |
+| `RESULTS_INVALID_AGE` | 年龄非数值或超出 0–120 |
+| `RESULTS_INVALID_SAMPLE` | 样本编号为空或重复 |
+
+手工改过的结果文件以文件值为准，不重新预测。
+
 ### 错误与确认
 
 - 错误统一返回 `{"error": {"code", "message", "details", "request_id"}}`；
 - 部分 CpG 未检出时，`/predict` 返回 **409** `CONFIRMATION_REQUIRED`，用户确认后带 `?fill_missing=true` 重试；
 - `/chat` 返回 `type=confirmation_required`，页面会出现“确认均值填充并继续”按钮；
-- `request_id` 同时写入 `X-Request-ID` 响应头和错误体，便于排查。
+- `request_id` 同时写入 `X-Request-ID` 响应头和错误体，便于排查；
+- `/chat` 的业务错误使用真实状态码：`400` 校验/样本错误、`410 UPLOAD_EXPIRED`、`413` 文件或样本过多、`503` 模型不可用；成功与需确认仍为 `200`。
 
 ### 成本与延迟
 
@@ -262,7 +484,7 @@ docker compose up -d
 
 - 默认 `METRICS_BACKEND=memory`：`/metrics` 返回 JSON，适合开发调试；
 - 生产设 `METRICS_BACKEND=prometheus`：`/metrics` 返回 Prometheus 文本，使用原生 Counter/Histogram；
-- 指标包括 `bio_age_http_requests_total`、`bio_age_llm_calls_total`、`bio_age_llm_tokens_total`、`bio_age_llm_cost_total`、`bio_age_llm_latency_seconds`、`bio_age_errors_total` 等；
+- 指标包括 `bio_age_http_requests_total`、`bio_age_llm_calls_total`、`bio_age_llm_tokens_total`、`bio_age_llm_cost_total`、`bio_age_llm_latency_seconds`、`bio_age_errors_total`、`bio_age_tool_calls_total`、`bio_age_report_source_total`、`bio_age_grounding_failures_total` 等；
 - `bio_age_llm_calls_total` 带 `task="report"|"chat"` 标签，可直接区分报告与追问；
 - 标签只包含 route/status/model/task/finish_reason/code/rating，不含 SampleID、CpG 或用户数据；
 - 多 worker 部署时，Prometheus 默认按进程计数；需要跨 worker 聚合请启用 `prometheus_client` 的 multiprocess mode，或把 `/metrics` 采集到单实例。
@@ -273,12 +495,17 @@ docker compose up -d
 
 ### 当前已实现（单实例 Demo）
 
-- **会话**：`app/main.py` 使用进程内 `sessions` 字典，`ConversationMemory` 保留最近 5 轮；超限后做截断压缩。已增加 `SessionFacts` 结构化事实槽位（最近分析、问卷摘要），无 TTL、无多 worker 共享，服务重启会丢失历史。
-- **工具编排**：`app/tools.py` 提供 `ToolSpec`/`ToolRegistry`，把预测、知识检索、风险检索、问卷读取封装为 Pydantic 契约工具，带超时/错误类型/Trace。
+- **会话**：`app/main.py` 使用进程内 `sessions` 字典，`ConversationMemory` 保留最近 5 轮；超限后做截断压缩。`SessionFacts` 保存结构化事实（样本绑定、分析历史、问卷摘要、待选择上传、待确认填充），无 TTL、无多 worker 共享，服务重启会丢失历史。
+- **单样本解读**：`/chat` 只解读一个样本；多样本文件返回 `sample_selection_required`（0 次 LLM），用户点选或直接回复 `sample_id` 后继续。上传暂存 `app/uploads.py` 绑定会话、TTL 30 分钟、只存结果行不存矩阵。
+- **工具编排**：`app/tools.py` 提供 `ToolSpec`/`ToolRegistry`，封装预测、知识检索、风险检索、问卷读取、历史对比、外部证据检索 6 个工具，带 Pydantic 入参、超时、错误类型与 Tool Trace。
+- **有界 Agent**：`agent/langchain_agent.py` 用 LangChain tool calling，仅覆盖追问路径；3–4 个只读工具、最多 2 轮、token 预算、白名单、参数校验、失败回退。
+- **外部证据**：`agent/mcp_client.py` 作为 MCP client 连接 `mcp_servers/pubmed_server.py`，查 NCBI E-utilities；查询自动剔除 SampleID。
 - **问卷**：`QuestionnaireStore` 为进程内存储，与服务同生命周期；已封装为 `get_questionnaire` 工具，问卷摘要写入事实槽位。
 - **模型**：进程内加载 pkl；演示模式使用合成模型与占位 CpG，不暴露真实位点；真实模型缺失时服务仍可启动，真实数据预测返回 503。
-- **数据与 Agent**：6 类校验、人工确认均值填充、grounding 校验、Demo 模式隔离、统一错误 envelope、`request_id`、Token/成本/延迟指标、模型分档、按任务 max_tokens、429/5xx 重试、memory/Prometheus 双指标后端。
-- **未启用**：Redis、Postgres、多租户、鉴权、限流、异步任务队列、流式输出、语义缓存；精确缓存经过评估后移除，原因是个性化报告/追问的精确命中率低。
+- **数据与质量**：6 类校验、人工确认均值填充、结果文件校验、grounding 全样本校验、Demo 模式隔离、统一错误 envelope + `request_id`、数据质量统一展示。
+- **成本与可观测**：模型分档、按任务 max_tokens、429/5xx 重试、Token/费用/延迟/`finish_reason` 指标、`task/model` 归因、memory/Prometheus 双后端、`/healthz` 自检。
+- **私有化**：OpenAI 兼容客户端，compose 提供 `ollama` / `vllm` profile；`scripts/check_llm_endpoint.py` 一键验证 grounding。
+- **未启用**：Redis、Postgres、多租户、鉴权、限流、异步批量解读、流式输出、语义缓存；精确缓存经评估后移除（命中率低）。
 
 ### 生产目标架构（设计，未实现）
 
@@ -314,6 +541,7 @@ docker compose up -d
 ### 已知限制
 
 - 会话无 TTL、无多实例共享，重启丢失；
+- 多样本选择用的上传暂存也是进程内（TTL 30 分钟），重启失效；生产应换对象存储 + Redis 引用；
 - 无鉴权/多租户/限流；CORS 默认只允许 localhost/127.0.0.1，跨域需配置 `ALLOWED_ORIGINS`；
 - 上传文件无病毒扫描，仅做大小/格式/编码校验；
 - LLM prompt 当前包含 SampleID、预测年龄/风险等结果，不包含原始 Beta 矩阵；生产应做样本 ID 伪名化和用户自由文本的 PII 脱敏；
@@ -340,13 +568,18 @@ docker compose up -d
 python -m pytest tests/ -v
 ```
 
-覆盖范围：
-- ✅ 文件解析（xlsx / csv / tsv / txt）
-- ✅ 演示数据生成（合成 CpG + 演示模型，不暴露真实位点）
-- ✅ 知识库检索（关键词 / 风险等级 / age_range 区间打分）
-- ✅ 对话记忆（压缩 / 反馈）
-- ✅ 类型化异常（格式 / 性别 / 重复样本）
-- ✅ Grounding 校验（防 LLM 编造年龄 / 未知样本）
+覆盖范围（140+ 用例）：
+- ✅ 文件解析（编码 / 分隔符 / `.xls` / 大小限制）
+- ✅ 6 类输入校验与确认填充
+- ✅ 结果文件校验（缺列 / 非法年龄 / 重复 / PII 列过滤）
+- ✅ 单样本选择（ID / 序号 / 风险描述 / 换样本 / 过期）
+- ✅ 演示数据与合成模型隔离
+- ✅ Tool Registry（注册 / 参数校验 / 超时 / 工具集合）
+- ✅ 结构化事实槽位（历史 / 样本绑定 / 待确认）
+- ✅ 有界 Agent（探活 / 回退 / 工具白名单）
+- ✅ MCP client（查询脱敏 / 不可用降级 / fake server）
+- ✅ Grounding（全样本覆盖 / 重复 / 编造）
+- ✅ LLM 用量、重试与指标后端
 
 ### Agent 行为评估
 
@@ -386,8 +619,9 @@ python -m eval.tool_evaluator
 |----|------|
 | **后端框架** | FastAPI + Uvicorn |
 | **机器学习** | ElasticNet + scikit-learn |
-| **Agent 框架** | 自研（Orchestrator + Tool 模式） |
-| **LLM 集成** | OpenAI 兼容 API（DeepSeek / 任意） |
+| **Agent 框架** | 自研确定性编排 + LangChain tool calling（追问路径） |
+| **MCP** | fastmcp（client + 本地 server），官方 mcp 1.x 兜底 |
+| **LLM 集成** | OpenAI 兼容 API（DeepSeek / Ollama / vLLM） |
 | **前端** | 原生 HTML + CSS + JavaScript |
 | **数据** | pandas + numpy + openpyxl |
 | **测试** | pytest |
@@ -407,23 +641,39 @@ python -m eval.tool_evaluator
 > "整个系统分层清晰：数据层（模型预测）→ Agent 层（智能调度）→ API 层（路由分发）→ 展示层（Web UI）。每层职责单一，可独立测试。"
 
 ### 3. 质量意识
-> "我写了 90+ 个单元测试覆盖核心函数，9 个行为/回归 Eval 场景验证 Agent 路由和降级，还接了 CI 自动运行。"
+> "我写了 140+ 个单元测试，9 个行为回归、5 个工具调用回归；还加了 `scripts/check_sync.py` 部署自检和 `/healthz` 运行时自检，避免半套代码上线。"
 
 ### 4. 产品意识
 > "报告底部加了👍👎反馈按钮，/metrics 统计反馈率，作为后续 bad case 复盘的入口；当前只做收集，不做自动训练闭环。"
 
-### 5. 持续学习
-> "后续计划加入 FAHR-Face（哈佛最新 PyTorch 模型）做面部生物学年龄估算，与甲基化时钟做多模态交叉验证，进一步提升评估准确性。"
+### 5. 取舍能力
+> "我刻意没做全量 FC、Redis、面部图像和语义缓存：全量 FC 在单工具固定域里只是增加延迟和不可审计；Redis 在单实例 Demo 下收益不抵运维成本；面部年龄与生物学年龄是不同构念，且涉及生物识别合规；语义缓存对健康数据误命中代价太高。"
+
+---
+
+## 自检与验收
+
+| 命令 | 用途 |
+|---|---|
+| `python scripts/check_sync.py` | **部署前**：检查文件、符号、字段、路由是否同步完整 |
+| `curl /healthz` | **运行时**：build、ui_hash、模型、Agent/MCP 能力、工具清单 |
+| `curl /metrics` | 调用数、Token、费用、延迟、工具/报告来源/grounding 失败 |
+| `python -m agent.mcp_client` | MCP 客户端自检（backend、工具列表） |
+| `python scripts/check_llm_endpoint.py --base-url ... --model ...` | 任意 OpenAI 兼容端点的报告 + grounding 冒烟 |
+| `python -m pytest tests/ -q` | 单元测试 |
+| `python -m eval.evaluator` / `python -m eval.tool_evaluator` | 行为回归 / 工具调用回归 |
+
+验收顺序：`check_sync` → 启动 → `/healthz`（build/ui_hash 对齐）→ 上传 Demo（出现选择）→ 选一个样本（出报告）→ 追问（Agent 工具）→ `/metrics` 归因。
 
 ---
 
 ## 后续规划
 
-- [ ] **FAHR-Face 集成** — 面部图像生物学年龄估算（哈佛 PyTorch 模型，权重待发布）
-- [ ] **多模态融合** — 甲基化 + 面部交叉验证报告
-- [ ] **用户系统** — 多用户支持、历史记录持久化
-- [ ] **模型在线更新** — 支持增量训练，随着数据积累提升精度
-- [ ] **LLM 输出漂移监控** — 统计学检测报告质量变化
+- [ ] **有界 Agent 评测** — 工具序列、步数、成本、成功率纳入回归
+- [ ] **Redis SessionStore** — 多实例共享会话与 TTL
+- [ ] **异步批量解读** — 队列 + 进度 + 预算上限，不进 `/chat`
+- [ ] **`/readyz`** — 依赖未就绪时返回 503
+- [ ] **LLM 输出漂移监控** — 报告质量与 grounding 通过率趋势
 
 ---
 

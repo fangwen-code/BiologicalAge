@@ -26,6 +26,7 @@ from app.errors import (
     CpgFormatError,
     DuplicateSampleError,
     EncodingError,
+    GroundingError,
     FileParseError,
     FileTooLargeError,
     GenderError,
@@ -34,8 +35,10 @@ from app.errors import (
     ModelCompatibilityError,
     ModelLoadError,
 )
+from app.metrics import get_metrics
 from app.questionnaire import build_personal_query
 from app.tools import ToolContext, build_default_registry
+from app.versions import get_versions
 from agent.knowledge_tool import KnowledgeEntry, format_knowledge_reply
 from agent.llm_client import get_llm_client
 from agent.trace import TraceRecorder
@@ -166,6 +169,8 @@ class AnalysisMode(Enum):
     KNOWLEDGE = "knowledge"     # 无数据，纯知识问答
 
 
+
+
 @dataclass
 class ToolResult:
     """单个工具的执行结果。"""
@@ -201,6 +206,7 @@ class AgentOrchestrator:
         existing_results: Optional[list] = None,
         questionnaire_store: Optional[Any] = None,
         fill_missing: Optional[bool] = None,
+        mode_hint: Optional[str] = None,
     ) -> Dict[str, Any]:
         """执行一次完整的 Agent 分析流程。
 
@@ -218,6 +224,7 @@ class AgentOrchestrator:
                 recorder,
                 questionnaire_store,
                 memory,
+                mode_hint=mode_hint,
             )
 
         # 1. 确定模式
@@ -257,10 +264,11 @@ class AgentOrchestrator:
         recorder: TraceRecorder,
         questionnaire_store: Optional[Any] = None,
         memory: Optional[Any] = None,
+        mode_hint: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """解读经典版预测结果，跳过模型预测直接到知识检索+报告生成。"""
+        """解读已有预测结果，跳过模型预测直接到知识检索+报告生成。"""
         analysis_data = {
-            "mode": "result_interpretation",
+            "mode": mode_hint or "result_interpretation",
             "tool_results": {"methylation_clock": results},
             "has_methylation": True,
         }
@@ -268,6 +276,7 @@ class AgentOrchestrator:
             memory.update_analysis(
                 results, analysis_id=uuid.uuid4().hex[:12]
             )
+            memory.clear_pending_confirmation()
         tool_ctx = ToolContext(
             questionnaire_store=questionnaire_store,
             memory=memory,
@@ -306,6 +315,7 @@ class AgentOrchestrator:
 
         await self._generate_llm_report(analysis_data, user_input, recorder)
         analysis_data["type"] = "prediction_result"
+        analysis_data["versions"] = get_versions()
         analysis_data["trace"] = recorder.to_dict()
         return analysis_data
 
@@ -351,10 +361,15 @@ class AgentOrchestrator:
                     meth_result.to_dict(orient="records"),
                     analysis_id=uuid.uuid4().hex[:12],
                 )
+                ctx.memory.clear_pending_confirmation()
             return await self._generate_report(ctx, recorder, questionnaire_store)
         except ConfirmationRequiredError as e:
             report = getattr(e, "report", None)
             confirmation = getattr(report, "confirmation", None)
+            if ctx.memory is not None and confirmation is not None:
+                ctx.memory.set_pending_confirmation(
+                    confirmation.model_dump()
+                )
             return {
                 "type": "confirmation_required",
                 "mode": "prediction_interpretation",
@@ -384,7 +399,11 @@ class AgentOrchestrator:
         """无数据时的处理：有历史则追问解读，无历史则引导。"""
         # 检查 memory 中是否有历史预测结果
         if ctx.memory and (ctx.memory.turn_count > 0 or ctx.memory.is_compressed):
-            # 有历史对话，是追问场景 → 先检索知识库，用检索结果做 grounding
+            # 追问场景：先尝试有界 agent（只读工具、最多 2 轮），失败再走确定性路径
+            agent_result = await self._run_agent_path(ctx, recorder)
+            if agent_result is not None:
+                return agent_result
+
             tool_ctx = ToolContext(memory=ctx.memory)
             with recorder.step(tool_name="search_knowledge"):
                 entries = await self.tools.execute(
@@ -476,6 +495,53 @@ class AgentOrchestrator:
             "trace": recorder.to_dict(),
         }
 
+    async def _run_agent_path(
+        self,
+        ctx: AgentContext,
+        recorder: TraceRecorder,
+    ) -> Optional[Dict[str, Any]]:
+        """有界 LangChain agent；不可用或失败返回 None，由调用方回退。"""
+        try:
+            from agent.langchain_agent import is_agent_available, run_agent
+        except Exception:
+            return None
+
+        if not is_agent_available():
+            return None
+
+        try:
+            with recorder.step(tool_name="agent_tools"):
+                result = await run_agent(
+                    user_input=ctx.user_input,
+                    memory=ctx.memory,
+                    tool_ctx=ToolContext(memory=ctx.memory),
+                    registry=self.tools,
+                    recorder=recorder,
+                )
+        except Exception as e:
+            print(f"Agent path failed ({type(e).__name__}), using fallback")
+            return None
+
+        if not result or not result.get("answer"):
+            return None
+
+        return {
+            "type": "follow_up",
+            "llm_answer": result["answer"],
+            "llm_usage": {
+                "task": "agent",
+                "rounds": result.get("rounds", 0),
+                "total_tokens": result.get("tokens", 0),
+            },
+            "agent": {
+                "rounds": result.get("rounds", 0),
+                "tool_calls": result.get("tool_calls", []),
+                "forced": result.get("forced", False),
+            },
+            "mode": "knowledge",
+            "trace": recorder.to_dict(),
+        }
+
     def _build_analysis_data(self, ctx: AgentContext) -> dict:
         """构建供 LLM 使用的结构化分析数据。"""
         data = {
@@ -498,22 +564,25 @@ class AgentOrchestrator:
         recorder: TraceRecorder,
         questionnaire_store: Optional[Any] = None,
         tool_ctx: Optional[ToolContext] = None,
+        row: Optional[dict] = None,
     ) -> None:
         """检索知识条目并写入 analysis_data：风险档位条目 + 问卷画像条目。
 
-        两个来源都是确定性知识条目——年龄加速值决定"加速的含义"，
-        问卷画像决定"个体的差异"，实现同一个年龄差、不同建议。
+        传入 row 时按该样本检索；否则退化到第一个样本（保持旧行为）。
         """
-        tool_data = analysis_data.get("tool_results", {})
-        meth_data = tool_data.get("methylation_clock")
-        if not (meth_data and isinstance(meth_data, list) and len(meth_data) > 0):
-            return
+        if row is None:
+            meth_data = analysis_data.get("tool_results", {}).get(
+                "methylation_clock"
+            )
+            rows = [meth_data] if isinstance(meth_data, dict) else (meth_data or [])
+            if not rows or not isinstance(rows[0], dict):
+                return
+            row = rows[0]
 
         tool_ctx = tool_ctx or ToolContext(
             questionnaire_store=questionnaire_store,
             analysis_data=analysis_data,
         )
-        row = meth_data[0]
         risk = row.get("Risk_Level", "")
         gap_str = row.get("Age_Gap", "")
         gap = float(gap_str) if isinstance(gap_str, (int, float)) else 0.0
@@ -616,6 +685,7 @@ class AgentOrchestrator:
         await self._generate_llm_report(analysis_data, ctx.user_input, recorder)
 
         analysis_data["type"] = "prediction_result"
+        analysis_data["versions"] = get_versions()
         analysis_data["trace"] = recorder.to_dict()
         return analysis_data
 
@@ -629,6 +699,7 @@ class AgentOrchestrator:
         llm = get_llm_client()
         if not llm.is_available():
             analysis_data["report_source"] = "template"
+            get_metrics().record_report_source("template")
             return
         usage: Dict[str, Any] = {}
         try:
@@ -640,12 +711,18 @@ class AgentOrchestrator:
                 )
             analysis_data["llm_report"] = llm_report
             analysis_data["report_source"] = "llm"
+            get_metrics().record_report_source("llm")
         except Exception as e:
             # 不打印异常详情，避免用户数据进入日志
             print(
                 f"LLM report failed ({type(e).__name__}), using template"
             )
+            if isinstance(e, GroundingError):
+                get_metrics().record_grounding_failure(
+                    getattr(e, "reason", "mismatch")
+                )
             analysis_data["report_source"] = "template"
+            get_metrics().record_report_source("template")
         finally:
             if usage:
                 analysis_data["llm_usage"] = usage
